@@ -189,6 +189,7 @@ class MainActivity : Activity() {
 
   function start() {
     var DEBUG = false;
+    var QUALITY = ''; // vazio = mantém a qualidade padrão do site. Para reduzir, use '480' ou '360'.
     var LIST = '$START_URL';
     var userPaused = false;
     var lastClick = 0;
@@ -259,21 +260,50 @@ class MainActivity : Activity() {
       return null;
     }
 
-    // Tentativa de usar qualidade menor (480p/360p) para carregar mais rápido.
-    // Só funciona se o site usar o JW Player com essa API; se não, é ignorado.
+    // Tenta escolher uma resolução menor no menu de engrenagem do player, para o vídeo
+    // começar mais rápido. Se não achar a engrenagem ou a opção, não faz nada.
     function lowerQuality(v) {
       if (v.__q) return;
       v.__q = true;
-      try {
-        var jp = window.jwplayer && window.jwplayer();
-        var lv = jp && jp.getQualityLevels && jp.getQualityLevels();
-        if (!lv || !lv.length) return;
-        var best = -1;
-        for (var i = 0; i < lv.length; i++) {
-          if (/480|360/.test(String(lv[i].label))) { best = i; break; }
-        }
-        if (best >= 0) jp.setCurrentQuality(best);
-      } catch (e) {}
+      if (!QUALITY) return;
+      var reGear = /config|setting|ajust|qualid|resolu|gear|cog/i;
+      function attr(e) {
+        return (e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('title') || '') + ' ' +
+          (typeof e.className === 'string' ? e.className : '') + ' ' + (e.id || '');
+      }
+      setTimeout(function () {
+        try {
+          var sc = v;
+          for (var i = 0; i < 8 && sc.parentElement; i++) sc = sc.parentElement;
+          var els = sc.querySelectorAll('button,[role="button"],a,[aria-label],[title]');
+          var gear = null;
+          for (var j = 0; j < els.length; j++) {
+            if (reGear.test(attr(els[j]))) { gear = els[j]; break; }
+          }
+          if (!gear) return;
+          gear.click();
+          setTimeout(function () {
+            try {
+              var want = QUALITY + 'p';
+              var all = sc.querySelectorAll('li,button,a,span,div,[role]');
+              var target = null;
+              for (var k = 0; k < all.length; k++) {
+                var t = (all[k].textContent || '').replace(/\s+/g, '').toLowerCase();
+                if (t.indexOf(want) === 0 && t.length <= want.length + 6 && visible(all[k])) {
+                  target = all[k]; break;
+                }
+              }
+              if (target) {
+                target.click();
+                // se o menu continuar aberto, fecha clicando de novo na engrenagem
+                setTimeout(function () { if (visible(target)) gear.click(); }, 600);
+              } else {
+                gear.click(); // não achou a opção: fecha o menu
+              }
+            } catch (e) {}
+          }, 500);
+        } catch (e) {}
+      }, 1500);
     }
 
     window.__jwNext = function () {
@@ -283,24 +313,44 @@ class MainActivity : Activity() {
       if (here === LIST) { location.reload(); } else { location.href = LIST; }
     };
 
+    // Procura o botão "próximo" do player (ícone |>) perto do <video>.
+    // 1) por nome (aria-label, title, id ou classe); 2) pelo botão que vem logo depois do "anterior".
+    function findNextBtn(v) {
+      var reNext = /next|pr[oó]xim|seguinte/i;
+      var rePrev = /prev|anterior/i;
+      var reSkip = /segundo|second|[^a-z]5[^0-9]|15/i;
+      function txt(e) {
+        return (e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('title') || '') + ' ' +
+          (e.id || '') + ' ' + (typeof e.className === 'string' ? e.className : '');
+      }
+      var n = v;
+      for (var lvl = 0; lvl < 8; lvl++) {
+        n = n.parentElement;
+        if (!n) break;
+        var els = n.querySelectorAll('button,[role="button"],a,[aria-label],[title]');
+        var prev = null;
+        for (var i = 0; i < els.length; i++) {
+          var t = txt(els[i]);
+          if (reNext.test(t) && !rePrev.test(t) && !reSkip.test(t)) return els[i];
+          if (!prev && rePrev.test(t) && !reSkip.test(t)) prev = els[i];
+        }
+        if (prev && prev.nextElementSibling) {
+          var sib = prev.nextElementSibling;
+          return sib.querySelector('button,[role="button"],a') || sib;
+        }
+      }
+      return null;
+    }
+
     // Pula para o próximo vídeo da sequência do próprio site.
-    // Tenta, na ordem: API do player, botão "próximo", terminar o vídeo atual
-    // (o site avança sozinho) e, por último, recomeçar pela lista.
+    // Tenta clicar no botão "próximo" do player; se não achar, leva o vídeo ao fim
+    // (o site avança sozinho) e, por último, recomeça pela lista.
     window.__jwSkip = function () {
       var v = realVideo();
       report(false);
       if (!v) { window.__jwNext(); return; }
       try {
-        var jp = window.jwplayer && window.jwplayer();
-        if (jp && jp.getPlaylist && jp.playlistItem) {
-          var pl = jp.getPlaylist();
-          var idx = jp.getPlaylistIndex();
-          if (pl && pl.length > idx + 1) { jp.playlistItem(idx + 1); return; }
-        }
-      } catch (e) {}
-      try {
-        var nb = document.querySelector(
-          '.jw-icon-next, [aria-label*="róxim" i], [aria-label*="next" i], button[class*="next" i]');
+        var nb = findNextBtn(v);
         if (nb) { nb.click(); return; }
       } catch (e) {}
       if (isFinite(v.duration) && v.duration > 0) {
