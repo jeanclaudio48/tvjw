@@ -118,10 +118,12 @@ class MainActivity : Activity() {
   if (window.__jwAuto) return;
   window.__jwAuto = true;
 
+  var DEBUG = true;
   var LIST = '$START_URL';
   var userPaused = false;
   var lastClick = 0;
   var endedTimer = null;
+  var stuckSince = 0;
 
   function pick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
   function visible(el) { var r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }
@@ -133,12 +135,19 @@ class MainActivity : Activity() {
       'contain:none!important;overflow:visible!important;}' +
     '.jw-fs-root{position:fixed!important;top:0!important;left:0!important;' +
       'width:100vw!important;height:100vh!important;max-width:none!important;max-height:none!important;' +
-      'margin:0!important;padding:0!important;z-index:2147483647!important;' +
+      'margin:0!important;padding:0!important;z-index:2147483646!important;' +
       'background:#000!important;transform:none!important;}' +
     '.jw-fs-root video{position:absolute!important;top:0!important;left:0!important;' +
       'width:100%!important;height:100%!important;object-fit:contain!important;background:#000!important;}' +
     'html,body{overflow:hidden!important;}';
   document.head.appendChild(st);
+
+  var dbg = document.createElement('div');
+  dbg.className = 'jw-dbg';
+  dbg.style.cssText = 'position:fixed;top:0;left:0;z-index:2147483647;background:#c00;' +
+    'color:#fff;font:14px monospace;padding:4px 8px;display:' + (DEBUG ? 'block' : 'none');
+  document.body.appendChild(dbg);
+  function log(t) { dbg.textContent = t; }
 
   function clearFs() {
     ['jw-fs-hide', 'jw-fs-anc', 'jw-fs-root'].forEach(function (c) {
@@ -157,10 +166,20 @@ class MainActivity : Activity() {
       if (!p) break;
       p.classList.add('jw-fs-anc');
       for (var i = 0; i < p.children.length; i++) {
-        if (p.children[i] !== n) p.children[i].classList.add('jw-fs-hide');
+        var ch = p.children[i];
+        if (ch !== n && !ch.classList.contains('jw-dbg')) ch.classList.add('jw-fs-hide');
       }
       n = p;
     }
+  }
+
+  function realVideo() {
+    var vs = document.querySelectorAll('video');
+    for (var i = 0; i < vs.length; i++) {
+      var v = vs[i];
+      if (visible(v) && (v.currentSrc || v.src)) return v;
+    }
+    return null;
   }
 
   window.__jwNext = function () {
@@ -170,7 +189,7 @@ class MainActivity : Activity() {
   };
 
   window.__jwToggle = function () {
-    var v = document.querySelector('video');
+    var v = realVideo();
     if (!v) return;
     if (v.paused) { userPaused = false; v.play(); } else { userPaused = true; v.pause(); }
   };
@@ -185,7 +204,7 @@ class MainActivity : Activity() {
   }
 
   setInterval(function () {
-    var v = document.querySelector('video');
+    var v = realVideo();
 
     if (v) {
       if (!v.__jw) {
@@ -193,23 +212,43 @@ class MainActivity : Activity() {
         v.addEventListener('ended', function () {
           clearTimeout(endedTimer);
           endedTimer = setTimeout(function () {
-            var cur = document.querySelector('video');
+            var cur = realVideo();
             if (!cur || cur.ended || cur.paused) window.__jwNext();
           }, 5000);
         });
         v.addEventListener('error', function () { setTimeout(window.__jwNext, 3000); });
       }
-      applyFs(v);
+
       v.muted = false;
       if (v.paused && !v.ended && !userPaused) { v.play().catch(function () {}); }
+
+      var playing = !v.paused && v.readyState >= 2;
+      if (playing) { applyFs(v); } else { clearFs(); }
+
+      if (playing || userPaused) {
+        stuckSince = 0;
+      } else if (!stuckSince) {
+        stuckSince = Date.now();
+      } else if (Date.now() - stuckSince > 15000) {
+        stuckSince = 0;
+        window.__jwNext();
+        return;
+      }
+
+      log('video | paused=' + v.paused + ' rs=' + v.readyState + ' ' +
+        v.videoWidth + 'x' + v.videoHeight + ' err=' + (v.error ? v.error.code : '-'));
       return;
     }
 
+    stuckSince = 0;
     if (document.getElementsByClassName('jw-fs-root').length) clearFs();
+
+    var btn = findAssistirAgora();
+    log('sem video | botao=' + (btn ? 'sim' : 'nao') + ' | videos no DOM=' +
+      document.querySelectorAll('video').length);
 
     if (Date.now() - lastClick < 4000) return;
 
-    var btn = findAssistirAgora();
     if (btn) { lastClick = Date.now(); btn.click(); return; }
 
     var items = Array.prototype.filter.call(
