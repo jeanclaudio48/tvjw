@@ -229,14 +229,17 @@ class MainActivity : Activity() {
         stuckSince = 0;
       } else if (!stuckSince) {
         stuckSince = Date.now();
-      } else if (Date.now() - stuckSince > 15000) {
+      } else if (Date.now() - stuckSince > 60000) {
         stuckSince = 0;
         window.__jwNext();
         return;
       }
 
+      var buf = 0;
+      try { if (v.buffered.length) buf = Math.round(v.buffered.end(v.buffered.length - 1) - v.currentTime); } catch (e) {}
       log('video | paused=' + v.paused + ' rs=' + v.readyState + ' ' +
-        v.videoWidth + 'x' + v.videoHeight + ' err=' + (v.error ? v.error.code : '-'));
+        v.videoWidth + 'x' + v.videoHeight + ' t=' + Math.round(v.currentTime) +
+        ' buf=' + buf + 's err=' + (v.error ? v.error.code : '-'));
       return;
     }
 
