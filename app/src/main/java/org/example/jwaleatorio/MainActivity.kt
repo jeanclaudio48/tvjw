@@ -19,6 +19,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import android.widget.Toast
 
 class MainActivity : Activity() {
 
@@ -70,7 +71,7 @@ class MainActivity : Activity() {
         root.addView(loading, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         setContentView(root)
 
-        WebView.setWebContentsDebuggingEnabled(true) // permite depurar via chrome://inspect
+        WebView.setWebContentsDebuggingEnabled(false)
 
         web.settings.apply {
             javaScriptEnabled = true
@@ -78,6 +79,10 @@ class MainActivity : Activity() {
             mediaPlaybackRequiresUserGesture = false
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             blockNetworkImage = true // não baixa imagens: a página carrega bem mais rápido
+            cacheMode = WebSettings.LOAD_DEFAULT
+            databaseEnabled = true
+            // Faz o WebView se identificar como um Chrome comum, igual ao navegador
+            userAgentString = userAgentString.replace("; wv", "").replace("Version/4.0 ", "")
         }
         web.addJavascriptInterface(Bridge(), "JWBridge")
 
@@ -127,6 +132,14 @@ class MainActivity : Activity() {
                 KeyEvent.KEYCODE_DPAD_RIGHT,
                 KeyEvent.KEYCODE_MEDIA_NEXT,
                 KeyEvent.KEYCODE_CHANNEL_UP -> {
+                    Toast.makeText(this, "Próximo vídeo", Toast.LENGTH_SHORT).show()
+                    web.evaluateJavascript("window.__jwSkip && window.__jwSkip()", null)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT,
+                KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+                KeyEvent.KEYCODE_CHANNEL_DOWN -> {
+                    Toast.makeText(this, "Recomeçando...", Toast.LENGTH_SHORT).show()
                     setLoading(true)
                     web.evaluateJavascript("window.__jwNext && window.__jwNext()", null)
                     return true
@@ -270,6 +283,32 @@ class MainActivity : Activity() {
       if (here === LIST) { location.reload(); } else { location.href = LIST; }
     };
 
+    // Pula para o próximo vídeo da sequência do próprio site.
+    // Tenta, na ordem: API do player, botão "próximo", terminar o vídeo atual
+    // (o site avança sozinho) e, por último, recomeçar pela lista.
+    window.__jwSkip = function () {
+      var v = realVideo();
+      report(false);
+      if (!v) { window.__jwNext(); return; }
+      try {
+        var jp = window.jwplayer && window.jwplayer();
+        if (jp && jp.getPlaylist && jp.playlistItem) {
+          var pl = jp.getPlaylist();
+          var idx = jp.getPlaylistIndex();
+          if (pl && pl.length > idx + 1) { jp.playlistItem(idx + 1); return; }
+        }
+      } catch (e) {}
+      try {
+        var nb = document.querySelector(
+          '.jw-icon-next, [aria-label*="róxim" i], [aria-label*="next" i], button[class*="next" i]');
+        if (nb) { nb.click(); return; }
+      } catch (e) {}
+      if (isFinite(v.duration) && v.duration > 0) {
+        try { v.currentTime = v.duration; return; } catch (e) {}
+      }
+      window.__jwNext();
+    };
+
     window.__jwToggle = function () {
       var v = realVideo();
       if (!v) return;
@@ -314,7 +353,7 @@ class MainActivity : Activity() {
           stuckSince = 0;
         } else if (!stuckSince) {
           stuckSince = Date.now();
-        } else if (Date.now() - stuckSince > 60000) {
+        } else if (Date.now() - stuckSince > 180000) {
           stuckSince = 0;
           window.__jwNext();
           return;
