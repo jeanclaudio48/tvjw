@@ -4,6 +4,8 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.view.Gravity
 import android.view.KeyEvent
@@ -17,7 +19,6 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 
@@ -25,7 +26,7 @@ class MainActivity : Activity() {
 
     private lateinit var root: FrameLayout
     private lateinit var web: WebView
-    private lateinit var loading: LinearLayout
+    private lateinit var loading: FrameLayout
     private var customView: View? = null
     private var customCallback: WebChromeClient.CustomViewCallback? = null
     private var injected = false
@@ -38,24 +39,49 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
+
     private fun setLoading(show: Boolean) {
-        loading.visibility = if (show) View.VISIBLE else View.GONE
+        val target = if (show) View.VISIBLE else View.GONE
+        if (loading.visibility != target) loading.visibility = target
+        if (show && root.indexOfChild(loading) != root.childCount - 1) loading.bringToFront()
     }
 
-    private fun buildLoading(): LinearLayout {
-        val ctx = this
-        return LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setBackgroundColor(Color.BLACK)
-            addView(ProgressBar(ctx))
-            addView(TextView(ctx).apply {
-                text = "Carregando..."
-                setTextColor(Color.WHITE)
-                textSize = 28f
+    private fun buildLoading(): FrameLayout {
+        return FrameLayout(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.rgb(22, 37, 55), Color.rgb(12, 21, 33), Color.rgb(6, 12, 21))
+            )
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            val content = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
-                setPadding(0, 32, 0, 0)
-            })
+                setPadding(dp(32), dp(16), dp(32), dp(16))
+            }
+            fun label(value: String, size: Float, color: Int, family: String): TextView =
+                TextView(this@MainActivity).apply {
+                    text = value
+                    textSize = size
+                    setTextColor(color)
+                    gravity = Gravity.CENTER
+                    typeface = Typeface.create(family, Typeface.NORMAL)
+                    includeFontPadding = false
+                }
+            fun addLabel(view: TextView, top: Int) {
+                content.addView(view, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(top) })
+            }
+            content.addView(LoadingIndicator(this@MainActivity), LinearLayout.LayoutParams(dp(84), dp(84)))
+            addLabel(label("JW On Demand", 12f, Color.rgb(145, 190, 218), "sans-serif-medium").apply {
+                letterSpacing = 0.22f
+            }, 24)
+            addLabel(label("Preparando o vídeo", 30f, Color.rgb(243, 247, 252), "sans-serif-medium"), 10)
+            addLabel(label("A reprodução começará automaticamente.", 15f, Color.rgb(172, 188, 205), "sans-serif"), 12)
+            addView(content, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER
+            ))
         }
     }
 
@@ -92,6 +118,11 @@ class MainActivity : Activity() {
                 setLoading(true)
             }
 
+            override fun onPageCommitVisible(view: WebView, url: String) {
+                // Garante a injeção no documento novo, mesmo se o progresso chegou cedo.
+                view.evaluateJavascript(AUTO_SCRIPT, null)
+            }
+
             override fun onPageFinished(view: WebView, url: String) {
                 view.evaluateJavascript(AUTO_SCRIPT, null)
             }
@@ -100,7 +131,7 @@ class MainActivity : Activity() {
         web.webChromeClient = object : WebChromeClient() {
             // Injeta o script antes da página terminar de carregar tudo
             override fun onProgressChanged(view: WebView, newProgress: Int) {
-                if (newProgress >= 40 && !injected) {
+                if (newProgress >= 25 && !injected) {
                     injected = true
                     view.evaluateJavascript(AUTO_SCRIPT, null)
                 }
@@ -112,6 +143,7 @@ class MainActivity : Activity() {
                 customCallback = callback
                 web.visibility = View.GONE
                 root.addView(view, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                if (loading.visibility == View.VISIBLE) loading.bringToFront()
             }
 
             override fun onHideCustomView() {
@@ -193,6 +225,9 @@ class MainActivity : Activity() {
     var LIST = '$START_URL';
     var userPaused = false;
     var lastClick = 0;
+    var lastClickStage = 0;
+    var lastClickRoute = '';
+    var lastClickSignature = '';
     var endedTimer = null;
     var stuckSince = 0;
     var lastReport = null;
@@ -374,7 +409,47 @@ class MainActivity : Activity() {
       return null;
     }
 
-    setInterval(function () {
+    // Eventos do DOM e do vídeo disparam verificações rápidas; o intervalo original
+    // continua como proteção para mudanças que não geram eventos observáveis.
+    var tickTimer = null;
+    var tickDue = 0;
+    function scheduleTick(delay) {
+      var due = Date.now() + delay;
+      if (tickTimer !== null && tickDue <= due) return;
+      if (tickTimer !== null) clearTimeout(tickTimer);
+      tickDue = due;
+      tickTimer = setTimeout(function () {
+        tickTimer = null;
+        tickDue = 0;
+        tick();
+      }, delay);
+    }
+
+    function clickStage(stage, elements) {
+      if (!elements.length) return;
+      var route = location.href;
+      var signature = stage + ':' + elements.map(function (el) {
+        return el.getAttribute('href') || (el.textContent || '').trim();
+      }).join('|');
+      // Só acelera quando a navegação realmente avançou para outra etapa ou
+      // mudou de rota E de candidatos. Na mesma tela, mantém a trava de 4 s.
+      var advanced = stage > lastClickStage ||
+        (route !== lastClickRoute && signature !== lastClickSignature);
+      var minGap = advanced ? 300 : 4000;
+      var remaining = minGap - (Date.now() - lastClick);
+      if (lastClick && remaining > 0) {
+        if (advanced) scheduleTick(remaining);
+        return;
+      }
+      lastClick = Date.now();
+      lastClickStage = stage;
+      lastClickRoute = route;
+      lastClickSignature = signature;
+      (stage === 3 ? elements[0] : pick(elements)).click();
+      scheduleTick(300);
+    }
+
+    function tick() {
       var v = realVideo();
 
       if (v) {
@@ -392,7 +467,11 @@ class MainActivity : Activity() {
 
         lowerQuality(v);
         v.muted = false;
-        if (v.paused && !v.ended && !userPaused) { v.play().catch(function () {}); }
+        if (v.paused && !v.ended && !userPaused &&
+            (!v.__jwPlayAttempt || Date.now() - v.__jwPlayAttempt >= 1000)) {
+          v.__jwPlayAttempt = Date.now();
+          v.play().catch(function () {});
+        }
 
         var playing = !v.paused && v.readyState >= 2;
         var active = playing || userPaused;
@@ -425,21 +504,39 @@ class MainActivity : Activity() {
       log('sem video | botao=' + (btn ? 'sim' : 'nao') + ' | videos no DOM=' +
         document.querySelectorAll('video').length);
 
-      if (Date.now() - lastClick < 4000) return;
-
-      if (btn) { lastClick = Date.now(); btn.click(); return; }
+      if (btn) { clickStage(3, [btn]); return; }
 
       var items = Array.prototype.filter.call(
         document.querySelectorAll('a[href*="mediaitems"]'), visible);
-      if (items.length) { lastClick = Date.now(); pick(items).click(); return; }
+      if (items.length) { clickStage(2, items); return; }
 
       var cats = Array.prototype.filter.call(
         document.querySelectorAll('a[href*="/categories/"]'), visible);
-      if (cats.length) { lastClick = Date.now(); pick(cats).click(); }
-    }, 1000);
+      if (cats.length) clickStage(1, cats);
+    }
+
+    if (window.MutationObserver) {
+      new MutationObserver(function () {
+        // Durante a reprodução, evita examinar a página a cada mudança do player.
+        if (lastReport !== true) scheduleTick(100);
+      }).observe(document.body, {
+        childList: true, subtree: true, attributes: true,
+        attributeFilter: ['src', 'href', 'hidden', 'aria-hidden']
+      });
+    }
+    ['loadstart', 'loadedmetadata', 'loadeddata', 'canplay', 'playing', 'pause', 'emptied'].forEach(function (name) {
+      document.addEventListener(name, function (event) {
+        if (event.target && event.target.tagName === 'VIDEO') scheduleTick(0);
+      }, true);
+    });
+    window.addEventListener('popstate', function () { scheduleTick(100); });
+    window.addEventListener('hashchange', function () { scheduleTick(100); });
+    setInterval(function () { scheduleTick(0); }, 1000);
+    tick();
   }
 
-  if (document.body) { start(); } else { document.addEventListener('DOMContentLoaded', start); }
+  if (document.body && document.head) { start(); }
+  else { document.addEventListener('DOMContentLoaded', start, { once: true }); }
 })();
 """.trimIndent()
     }
