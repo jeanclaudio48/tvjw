@@ -4,14 +4,11 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
-import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
@@ -22,8 +19,6 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.TextView
 import android.widget.Toast
 
 class MainActivity : Activity() {
@@ -55,8 +50,6 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
-
     private fun setLoading(show: Boolean) {
         val target = if (show) View.VISIBLE else View.GONE
         if (loading.visibility != target) loading.visibility = target
@@ -65,38 +58,9 @@ class MainActivity : Activity() {
 
     private fun buildLoading(): FrameLayout {
         return FrameLayout(this).apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(Color.rgb(22, 37, 55), Color.rgb(12, 21, 33), Color.rgb(6, 12, 21))
-            )
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
-            val content = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER
-                setPadding(dp(32), dp(16), dp(32), dp(16))
-            }
-            fun label(value: String, size: Float, color: Int, family: String): TextView =
-                TextView(this@MainActivity).apply {
-                    text = value
-                    textSize = size
-                    setTextColor(color)
-                    gravity = Gravity.CENTER
-                    typeface = Typeface.create(family, Typeface.NORMAL)
-                    includeFontPadding = false
-                }
-            fun addLabel(view: TextView, top: Int) {
-                content.addView(view, LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(top) })
-            }
-            content.addView(LoadingIndicator(this@MainActivity), LinearLayout.LayoutParams(dp(84), dp(84)))
-            addLabel(label("JW On Demand", 12f, Color.rgb(145, 190, 218), "sans-serif-medium").apply {
-                letterSpacing = 0.22f
-            }, 24)
-            addLabel(label("Preparando o vídeo", 30f, Color.rgb(243, 247, 252), "sans-serif-medium"), 10)
-            addLabel(label("A reprodução começará automaticamente.", 15f, Color.rgb(172, 188, 205), "sans-serif"), 12)
-            addView(content, FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER
+            setBackgroundColor(Color.rgb(3, 9, 22))
+            addView(LoadingScene(this@MainActivity), FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
             ))
         }
     }
