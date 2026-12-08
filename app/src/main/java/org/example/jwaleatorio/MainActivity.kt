@@ -7,6 +7,10 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.SystemClock
+import android.util.Log
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -30,12 +34,24 @@ class MainActivity : Activity() {
     private var customView: View? = null
     private var customCallback: WebChromeClient.CustomViewCallback? = null
     private var injected = false
+    private var documentStart = false
+    private var sessionStarted = SystemClock.elapsedRealtime()
+    private var pageStarted = sessionStarted
 
     /** Ponte chamada pelo JavaScript da página para mostrar/esconder a tela "Carregando". */
     inner class Bridge {
         @JavascriptInterface
         fun state(playing: Boolean) {
             runOnUiThread { setLoading(!playing) }
+        }
+
+        @JavascriptInterface
+        fun phase(name: String) {
+            if (name !in setOf("script", "watch", "source", "play-request", "metadata", "canplay", "playing", "restart", "ended", "error", "buffering")) return
+            runOnUiThread {
+                val now = SystemClock.elapsedRealtime()
+                Log.i("JWOnDemand", "$name | sessao=${now - sessionStarted}ms | pagina=${now - pageStarted}ms")
+            }
         }
     }
 
@@ -111,10 +127,23 @@ class MainActivity : Activity() {
             userAgentString = userAgentString.replace("; wv", "").replace("Version/4.0 ", "")
         }
         web.addJavascriptInterface(Bridge(), "JWBridge")
+        // Inicia a automação assim que o DOM começa a ser construído, quando suportado.
+        // Em WebViews antigos, mantém a estratégia de injeção por progresso/commit.
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            try {
+                WebViewCompat.addDocumentStartJavaScript(web, AUTO_SCRIPT, setOf("https://www.jw.org", "https://jw.org"))
+                documentStart = true
+            } catch (e: RuntimeException) {
+                Log.w("JWOnDemand", "Injeção antecipada indisponível; usando fallback", e)
+            }
+        }
+        Log.i("JWOnDemand", "documentStart=$documentStart")
 
         web.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
                 injected = false
+                pageStarted = SystemClock.elapsedRealtime()
+                Log.i("JWOnDemand", "page-start | sessao=${pageStarted - sessionStarted}ms")
                 setLoading(true)
             }
 
@@ -131,7 +160,7 @@ class MainActivity : Activity() {
         web.webChromeClient = object : WebChromeClient() {
             // Injeta o script antes da página terminar de carregar tudo
             override fun onProgressChanged(view: WebView, newProgress: Int) {
-                if (newProgress >= 25 && !injected) {
+                if (!documentStart && newProgress >= 10 && !injected) {
                     injected = true
                     view.evaluateJavascript(AUTO_SCRIPT, null)
                 }
@@ -212,10 +241,11 @@ class MainActivity : Activity() {
     override fun onDestroy() { web.destroy(); super.onDestroy() }
 
     companion object {
-        private const val START_URL = "https://www.jw.org/pt/biblioteca/videos/"
+        private const val START_URL = "https://www.jw.org/pt/biblioteca/videos/#pt/home"
 
         private val AUTO_SCRIPT = """
 (function () {
+  if (window.top !== window || !/^https:\/\/(www\.)?jw\.org(?:\/|${'$'})/i.test(location.href)) return;
   if (window.__jwAuto) return;
   window.__jwAuto = true;
 
@@ -224,15 +254,21 @@ class MainActivity : Activity() {
     var QUALITY = ''; // vazio = mantém a qualidade padrão do site. Para reduzir, use '480' ou '360'.
     var LIST = '$START_URL';
     var userPaused = false;
-    var lastClick = 0;
-    var lastClickStage = 0;
-    var lastClickRoute = '';
-    var lastClickSignature = '';
     var endedTimer = null;
     var stuckSince = 0;
     var lastReport = null;
+    var lastPhase = '';
+    var lastSource = '';
+    var lastVideo = null;
+    var watchStarted = 0;
 
-    function pick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
+    function phase(name) {
+      if (lastPhase === name) return;
+      lastPhase = name;
+      try { if (window.JWBridge) window.JWBridge.phase(name); } catch (e) {}
+    }
+    phase('script');
+
     function visible(el) { var r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }
 
     function report(playing) {
@@ -286,11 +322,16 @@ class MainActivity : Activity() {
       }
     }
 
+    function videoSource(v) {
+      var source = v.querySelector('source[src]');
+      return v.currentSrc || v.getAttribute('src') || (source && source.getAttribute('src')) || (v.srcObject ? 'stream' : '');
+    }
+
     function realVideo() {
       var vs = document.querySelectorAll('video');
       for (var i = 0; i < vs.length; i++) {
         var v = vs[i];
-        if (visible(v) && (v.currentSrc || v.src)) return v;
+        if (visible(v) && videoSource(v)) return v;
       }
       return null;
     }
@@ -343,9 +384,14 @@ class MainActivity : Activity() {
 
     window.__jwNext = function () {
       clearFs();
+      phase('restart');
       report(false);
       var here = location.href.split('#')[0];
-      if (here === LIST) { location.reload(); } else { location.href = LIST; }
+      if (here === LIST.split('#')[0]) {
+        // Reinicia sempre na página principal, inclusive se o player mudou o hash.
+        history.replaceState(null, '', LIST);
+        location.reload();
+      } else { location.href = LIST; }
     };
 
     // Procura o botão "próximo" do player (ícone |>) perto do <video>.
@@ -425,52 +471,73 @@ class MainActivity : Activity() {
       }, delay);
     }
 
-    function clickStage(stage, elements) {
-      if (!elements.length) return;
-      var route = location.href;
-      var signature = stage + ':' + elements.map(function (el) {
-        return el.getAttribute('href') || (el.textContent || '').trim();
-      }).join('|');
-      // Só acelera quando a navegação realmente avançou para outra etapa ou
-      // mudou de rota E de candidatos. Na mesma tela, mantém a trava de 4 s.
-      var advanced = stage > lastClickStage ||
-        (route !== lastClickRoute && signature !== lastClickSignature);
-      var minGap = advanced ? 300 : 4000;
-      var remaining = minGap - (Date.now() - lastClick);
-      if (lastClick && remaining > 0) {
-        if (advanced) scheduleTick(remaining);
-        return;
-      }
-      lastClick = Date.now();
-      lastClickStage = stage;
-      lastClickRoute = route;
-      lastClickSignature = signature;
-      (stage === 3 ? elements[0] : pick(elements)).click();
-      scheduleTick(300);
+    function clickWatch(btn) {
+      // Um único clique durante a inicialização; não navega por categorias.
+      watchStarted = Date.now();
+      phase('watch');
+      btn.click();
+      scheduleTick(50);
+    }
+
+    function onVideoHome() {
+      return location.href.split('#')[0] === LIST.split('#')[0] &&
+        (!location.hash || location.hash === '#pt/home');
     }
 
     function tick() {
+      // Na página inicial, aguarda exclusivamente o botão oficial, mesmo
+      // se os links das categorias ou um vídeo em destaque aparecerem antes.
+      if (!watchStarted && !lastVideo && onVideoHome()) {
+        report(false);
+        var homeButton = findAssistirAgora();
+        if (homeButton) clickWatch(homeButton);
+        return;
+      }
       var v = realVideo();
 
       if (v) {
+        watchStarted = 0;
+        var source = videoSource(v);
+        if (lastVideo !== v || lastSource !== source) {
+          lastVideo = v;
+          lastSource = source;
+          // Não reinicia o download com load(); apenas permite buffer antecipado.
+          v.preload = 'auto';
+          phase('source');
+        }
         if (!v.__jw) {
           v.__jw = true;
           v.addEventListener('ended', function () {
+            phase('ended');
             clearTimeout(endedTimer);
             endedTimer = setTimeout(function () {
               var cur = realVideo();
               if (!cur || cur.ended || cur.paused) window.__jwNext();
             }, 5000);
           });
-          v.addEventListener('error', function () { setTimeout(window.__jwNext, 3000); });
+          v.addEventListener('error', function () {
+            phase('error');
+            setTimeout(window.__jwNext, 3000);
+          });
         }
 
         lowerQuality(v);
         v.muted = false;
-        if (v.paused && !v.ended && !userPaused &&
-            (!v.__jwPlayAttempt || Date.now() - v.__jwPlayAttempt >= 1000)) {
+        if (v.paused && !v.ended && !userPaused && !v.__jwPendingPlay &&
+            (!v.__jwPlayAttempt || Date.now() - v.__jwPlayAttempt >= 250)) {
           v.__jwPlayAttempt = Date.now();
-          v.play().catch(function () {});
+          phase('play-request');
+          // play() pode aguardar a rede; não acumula novas chamadas enquanto pendente.
+          var token = {};
+          v.__jwPendingPlay = token;
+          function settle() {
+            if (v.__jwPendingPlay === token) v.__jwPendingPlay = null;
+          }
+          try {
+            var result = v.play();
+            if (result && typeof result.then === 'function') result.then(settle, settle);
+            else settle();
+          } catch (e) { settle(); }
         }
 
         var playing = !v.paused && v.readyState >= 2;
@@ -500,43 +567,64 @@ class MainActivity : Activity() {
       report(false);
       if (document.getElementsByClassName('jw-fs-root').length) clearFs();
 
+      // Se o clique ainda estiver preparando o player, não o repete.
+      // Depois da janela de segurança, só tenta novamente o botão oficial.
+      if (watchStarted && Date.now() - watchStarted < 15000) return;
       var btn = findAssistirAgora();
       log('sem video | botao=' + (btn ? 'sim' : 'nao') + ' | videos no DOM=' +
         document.querySelectorAll('video').length);
+      if (btn && onVideoHome()) clickWatch(btn);
 
-      if (btn) { clickStage(3, [btn]); return; }
-
-      var items = Array.prototype.filter.call(
-        document.querySelectorAll('a[href*="mediaitems"]'), visible);
-      if (items.length) { clickStage(2, items); return; }
-
-      var cats = Array.prototype.filter.call(
-        document.querySelectorAll('a[href*="/categories/"]'), visible);
-      if (cats.length) clickStage(1, cats);
     }
 
     if (window.MutationObserver) {
       new MutationObserver(function () {
         // Durante a reprodução, evita examinar a página a cada mudança do player.
-        if (lastReport !== true) scheduleTick(100);
+        if (lastReport !== true) scheduleTick(25);
       }).observe(document.body, {
         childList: true, subtree: true, attributes: true,
-        attributeFilter: ['src', 'href', 'hidden', 'aria-hidden']
+        attributeFilter: ['src', 'href', 'hidden', 'aria-hidden', 'class', 'style']
       });
     }
-    ['loadstart', 'loadedmetadata', 'loadeddata', 'canplay', 'playing', 'pause', 'emptied'].forEach(function (name) {
+    ['loadstart', 'loadedmetadata', 'loadeddata', 'canplay', 'playing', 'pause', 'emptied', 'waiting'].forEach(function (name) {
       document.addEventListener(name, function (event) {
-        if (event.target && event.target.tagName === 'VIDEO') scheduleTick(0);
+        var v = event.target;
+        if (!v || v.tagName !== 'VIDEO') return;
+        if (v === realVideo()) {
+          if (name === 'loadedmetadata') phase('metadata');
+          if (name === 'canplay') phase('canplay');
+          if (name === 'playing') phase('playing');
+          if (name === 'waiting') phase('buffering');
+        }
+        scheduleTick(0);
       }, true);
     });
     window.addEventListener('popstate', function () { scheduleTick(100); });
     window.addEventListener('hashchange', function () { scheduleTick(100); });
-    setInterval(function () { scheduleTick(0); }, 1000);
+    function fallbackTick() {
+      scheduleTick(0);
+      setTimeout(fallbackTick, lastReport === true ? 1000 : 250);
+    }
+    setTimeout(fallbackTick, 250);
     tick();
   }
 
-  if (document.body && document.head) { start(); }
-  else { document.addEventListener('DOMContentLoaded', start, { once: true }); }
+  var started = false;
+  var bootstrapObserver = null;
+  function boot() {
+    if (started || !document.body || !document.head) return;
+    started = true;
+    if (bootstrapObserver) bootstrapObserver.disconnect();
+    start();
+  }
+  boot();
+  if (!started) {
+    if (window.MutationObserver) {
+      bootstrapObserver = new MutationObserver(boot);
+      bootstrapObserver.observe(document, { childList: true, subtree: true });
+    }
+    document.addEventListener('DOMContentLoaded', boot, { once: true });
+  }
 })();
 """.trimIndent()
     }
